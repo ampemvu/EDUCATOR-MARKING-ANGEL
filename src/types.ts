@@ -1,6 +1,57 @@
 export type NavTab = 'setup' | 'live' | 'marks' | 'blueprint';
 
-export type OrbState = 'idle' | 'connecting' | 'listening' | 'thinking' | 'speaking' | 'error';
+export type OrbState =
+  | 'idle'
+  | 'connecting'
+  | 'listening'
+  | 'thinking'
+  | 'speaking'
+  | 'shock'
+  | 'squint'
+  | 'wink'
+  | 'reading'
+  | 'glance'
+  | 'error';
+
+export type GuideTarget =
+  | null
+  | 'upload-pdfs'
+  | 'extract-rubric'
+  | 'open-live'
+  | 'camera-stage'
+  | 'grade-button'
+  | 'marks-sheet';
+
+export interface EducatorProfile {
+  title: string;
+  firstName: string;
+  surname: string;
+}
+
+export type AngelTriggerAction =
+  | 'none'
+  | 'extract_rubric'
+  | 'start_live'
+  | 'stop_live'
+  | 'grade_frame'
+  | 'export_csv'
+  | 'reset_script'
+  | 'silence';
+
+export interface ReferenceSource {
+  url: string;
+  title?: string;
+}
+
+export interface AngelBrainResponse {
+  spokenReply: string;
+  eyeState: OrbState;
+  navigateToTab: NavTab | 'stay';
+  guideTarget: Exclude<GuideTarget, null> | 'none';
+  triggerAction: AngelTriggerAction;
+  questionRef?: string;
+  sources?: ReferenceSource[];
+}
 
 export type GradeStatus = 'pending' | 'correct' | 'partial' | 'alternative' | 'incorrect' | 'recheck';
 
@@ -42,6 +93,7 @@ export interface GradeRecord {
   alternativeNote?: string;
   teacherOverride?: boolean;
   snapshotDataUrl?: string;
+  sources?: ReferenceSource[];
   timestamp: string;
 }
 

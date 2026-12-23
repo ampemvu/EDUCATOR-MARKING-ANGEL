@@ -15,9 +15,10 @@ import {
   RotateCcw,
   Volume2,
 } from 'lucide-react';
-import type { GradeRecord, OrbState, RubricData, TranscriptEntry } from '../types.ts';
+import type { GradeRecord, GuideTarget, OrbState, RubricData, TranscriptEntry } from '../types.ts';
 import { VoiceOrb } from './VoiceOrb.tsx';
 import { QUICK_VOICE_PROMPTS } from '../data/blueprintData.ts';
+import { EYE_PHRASES } from '../data/eyePhrases.ts';
 import {
   GaplessPcmPlayer,
   computeRmsLevel,
@@ -29,11 +30,15 @@ interface LiveDeskViewProps {
   rubric: RubricData | null;
   systemInstructions: string;
   voiceName: string;
+  teacherName: string;
   grades: Record<string, GradeRecord>;
   transcript: TranscriptEntry[];
   isLiveActive: boolean;
   connectSignal: number;
   disconnectSignal: number;
+  gradeSignal: number;
+  guideTarget: GuideTarget;
+  onEyeEvent: (state: OrbState, message?: string, speakAloud?: boolean) => void;
   onLiveStateChange: (active: boolean) => void;
   onUpsertGrade: (record: GradeRecord) => void;
   onAddTranscript: (entry: Omit<TranscriptEntry, 'id' | 'timestamp'>) => void;
@@ -44,11 +49,15 @@ export function LiveDeskView({
   rubric,
   systemInstructions,
   voiceName,
+  teacherName,
   grades,
   transcript,
   isLiveActive,
   connectSignal,
   disconnectSignal,
+  gradeSignal,
+  guideTarget,
+  onEyeEvent,
   onLiveStateChange,
   onUpsertGrade,
   onAddTranscript,
@@ -86,6 +95,7 @@ export function LiveDeskView({
   const gradesRef = useRef(grades);
   const lastConnectSignalRef = useRef(connectSignal);
   const lastDisconnectSignalRef = useRef(disconnectSignal);
+  const lastGradeSignalRef = useRef(gradeSignal);
 
   const questions = rubric?.questions ?? [];
   const activeQuestion = questions[selectedQuestionIdx] ?? null;
@@ -250,7 +260,10 @@ export function LiveDeskView({
   const startLiveSession = useCallback(async () => {
     setSessionError(null);
     setOrbState('connecting');
-    setLastLiveStatus('Starting camera & voice link...');
+    const displayName = teacherName.trim();
+    const loadingText = EYE_PHRASES.loading(displayName);
+    setLastLiveStatus(displayName ? `Loading, ${displayName}...` : 'Thinking...');
+    onEyeEvent('connecting', loadingText, true);
 
     if (!cameraActive && !uploadedPreviewUrl) {
       await startCamera(facingMode);
@@ -301,6 +314,7 @@ export function LiveDeskView({
           rubric,
           systemInstructions,
           voiceName,
+          teacherName: teacherName.trim(),
           existingGrades: existingGradesPayload,
         }),
       );
@@ -353,6 +367,9 @@ export function LiveDeskView({
 
       const type = String(msg.type || '');
       if (type === 'ready') {
+        if ('speechSynthesis' in window) {
+          window.speechSynthesis.cancel();
+        }
         onLiveStateChange(true);
         setOrbState('listening');
         setLastLiveStatus(`Live voice active · ${String(msg.voiceName || voiceName)}`);
@@ -363,6 +380,9 @@ export function LiveDeskView({
           setFramesSent((c) => c + 1);
         }
       } else if (type === 'audio' && typeof msg.data === 'string') {
+        if ('speechSynthesis' in window) {
+          window.speechSynthesis.cancel();
+        }
         playerRef.current?.playBase64Chunk(msg.data, (playing) => {
           if (playing) setOrbState('speaking');
           else if (wsRef.current?.readyState === WebSocket.OPEN) setOrbState('listening');
@@ -387,6 +407,12 @@ export function LiveDeskView({
           ...rec,
           snapshotDataUrl: freshFrame,
         });
+        if (rec.alternativeUsed) {
+          setOrbState('shock');
+          window.setTimeout(() => {
+            setOrbState((prev) => (prev === 'shock' ? (playerRef.current?.isPlaying ? 'speaking' : 'listening') : prev));
+          }, 1800);
+        }
         if (questions.length > 0) {
           const matchIdx = questions.findIndex(
             (q) => q.questionNumber.toLowerCase() === rec.questionNumber.toLowerCase(),
@@ -441,10 +467,12 @@ export function LiveDeskView({
     rubric,
     systemInstructions,
     voiceName,
+    teacherName,
     captureFrameBase64,
     onLiveStateChange,
     onAddTranscript,
     onUpsertGrade,
+    onEyeEvent,
     questions,
     stopLiveSession,
   ]);
@@ -487,7 +515,8 @@ export function LiveDeskView({
     }
 
     setGradingFrame(true);
-    setOrbState('thinking');
+    setOrbState('reading');
+    onEyeEvent('reading', EYE_PHRASES.reading());
     try {
       const response = await fetch('/api/grade-frame', {
         method: 'POST',
@@ -503,6 +532,18 @@ export function LiveDeskView({
       const data = await response.json();
       if (!response.ok) {
         throw new Error(data.error || 'Could not grade this frame.');
+      }
+
+      // Check for blurry lens / missing handwriting before grading
+      if (data.handwritingDetected === false) {
+        const warning = EYE_PHRASES.lensDirty();
+        setOrbState('squint');
+        onEyeEvent('squint', warning, true);
+        onAddTranscript({
+          speaker: 'assistant',
+          text: `${warning}${data.visibilityIssue ? ` (${String(data.visibilityIssue)})` : ''}`,
+        });
+        return;
       }
 
       const record: GradeRecord = {
@@ -526,16 +567,17 @@ export function LiveDeskView({
         questionRef: record.questionNumber,
       });
 
-      // Speak aloud via browser synthesis when Live WebSocket isn't active
-      if (!isLiveActive && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-        const utter = new SpeechSynthesisUtterance(spoken);
-        utter.rate = 1.02;
-        utter.onstart = () => setOrbState('speaking');
-        utter.onend = () => setOrbState('idle');
-        window.speechSynthesis.speak(utter);
-      } else {
-        setOrbState(isLiveActive ? 'listening' : 'idle');
+      const celebrationState: OrbState = record.alternativeUsed
+        ? 'shock'
+        : record.awardedMarks >= record.maxMarks
+          ? 'wink'
+          : 'speaking';
+      setOrbState(celebrationState);
+      onEyeEvent(celebrationState, `Q${record.questionNumber}: ${record.awardedMarks}/${record.maxMarks} — ${spoken}`, !isLiveActive);
+      if (record.alternativeUsed || record.awardedMarks >= record.maxMarks) {
+        window.setTimeout(() => {
+          setOrbState(isLiveActive ? 'listening' : 'idle');
+        }, 1800);
       }
     } catch (e) {
       setSessionError(e instanceof Error ? e.message : 'Frame grading failed.');
@@ -544,6 +586,14 @@ export function LiveDeskView({
       setGradingFrame(false);
     }
   };
+
+  useEffect(() => {
+    if (gradeSignal !== lastGradeSignalRef.current) {
+      lastGradeSignalRef.current = gradeSignal;
+      handleSnapAndGrade();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [gradeSignal]);
 
   const handleSendPrompt = (promptText: string) => {
     const trimmed = promptText.trim();
@@ -705,7 +755,13 @@ export function LiveDeskView({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-6 items-start">
         {/* Left Zone: Live Camera Optics + Acoustic Voice Orb */}
         <div className="lg:col-span-7 space-y-4">
-          <div className="relative bg-[#0F1115] rounded-2xl overflow-hidden border border-[#232730]">
+          <div
+            className={`relative bg-[#0F1115] rounded-2xl overflow-hidden border transition-all ${
+              guideTarget === 'camera-stage'
+                ? 'border-[#C81E1E] ring-4 ring-[#C81E1E]/30'
+                : 'border-[#232730]'
+            }`}
+          >
             {/* Viewfinder surface */}
             <div className="relative aspect-[4/3] sm:aspect-[16/10] w-full flex items-center justify-center bg-[#0F1115]">
               <video
@@ -826,9 +882,15 @@ export function LiveDeskView({
               )}
             </div>
 
-            {/* Bottom studio control strip anchored with Voice Orb */}
+            {/* Bottom studio control strip anchored with Book-Iris Eye Companion */}
             <div className="px-4 py-3 bg-[#171A21] border-t border-white/10 flex flex-wrap items-center justify-between gap-3">
-              <VoiceOrb state={orbState} amplitudeRef={amplitudeRef} size={50} compact />
+              <VoiceOrb
+                state={orbState}
+                amplitudeRef={amplitudeRef}
+                size={56}
+                compact
+                teacherName={teacherName.trim() || undefined}
+              />
 
               <div className="flex items-center gap-2">
                 {isLiveActive && (
@@ -851,7 +913,9 @@ export function LiveDeskView({
                   type="button"
                   onClick={handleSnapAndGrade}
                   disabled={gradingFrame}
-                  className="min-h-[42px] px-3.5 inline-flex items-center gap-1.5 rounded-lg bg-white text-[#181A1F] text-xs font-semibold hover:bg-neutral-200 disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
+                  className={`min-h-[42px] px-3.5 inline-flex items-center gap-1.5 rounded-lg bg-white text-[#181A1F] text-xs font-semibold hover:bg-neutral-200 disabled:opacity-50 transition-all whitespace-nowrap cursor-pointer ${
+                    guideTarget === 'grade-button' ? 'ring-4 ring-[#C81E1E]/50' : ''
+                  }`}
                 >
                   {gradingFrame ? (
                     <Loader2 className="w-4 h-4 animate-spin" />

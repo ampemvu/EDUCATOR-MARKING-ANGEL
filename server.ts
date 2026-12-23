@@ -127,6 +127,65 @@ function formatRubricContext(rubric: RubricPayload | null): string {
   return lines.join('\n');
 }
 
+interface ReferenceSource {
+  url: string;
+  title?: string;
+}
+
+function extractCitations(interaction: unknown): ReferenceSource[] {
+  const seen = new Set<string>();
+  const sources: ReferenceSource[] = [];
+  const steps = (interaction as { steps?: unknown[] } | null)?.steps;
+  if (!Array.isArray(steps)) return sources;
+
+  for (const step of steps) {
+    const s = step as { type?: string; content?: unknown[] };
+    if (s.type !== 'model_output' || !Array.isArray(s.content)) continue;
+    for (const block of s.content) {
+      const b = block as { type?: string; annotations?: unknown[] };
+      if (b.type !== 'text' || !Array.isArray(b.annotations)) continue;
+      for (const ann of b.annotations) {
+        const a = ann as { type?: string; url?: string; title?: string };
+        if (a.type === 'url_citation' && a.url && !seen.has(a.url)) {
+          seen.add(a.url);
+          sources.push({ url: a.url, title: a.title || undefined });
+          if (sources.length >= 5) return sources;
+        }
+      }
+    }
+  }
+  return sources;
+}
+
+async function findCurriculumSources(
+  query: string,
+  subjectHint?: string,
+): Promise<{ summary: string; sources: ReferenceSource[] }> {
+  const cleanQuery = query.trim();
+  if (!cleanQuery) return { summary: '', sources: [] };
+
+  const subjectLine = subjectHint ? `Subject area: ${subjectHint}.` : '';
+  const interaction = await ai.interactions.create({
+    model: 'gemini-helium',
+    input: [
+      {
+        type: 'text',
+        text: `Look up authoritative South African curriculum guidance to answer or verify this educator question. Prioritize Siyavula (siyavula.com), the South African Department of Basic Education (education.gov.za), Mind the Gap study guides, and CAPS-aligned textbooks. ${subjectLine}
+
+Query: ${cleanQuery}
+
+Give a clear, concise 2-4 sentence summary suitable to read aloud calmly to a teacher. Focus on accurate facts and whether alternative methods or equivalent answers deserve full credit. Do not use markdown formatting or bullet symbols.`,
+      },
+    ],
+    tools: [{ type: 'google_search' }],
+    store: false,
+  });
+
+  const sources = extractCitations(interaction);
+  const summary = (interaction.output_text || '').trim();
+  return { summary, sources };
+}
+
 const app = express();
 app.use(express.json({ limit: '40mb' }));
 
@@ -309,7 +368,8 @@ app.post('/api/grade-frame', async (req, res) => {
         ? `FOCUS ON QUESTION: ${targetQuestionNumber} (if another question is clearly shown instead, report the actual visible questionNumber).`
         : 'Identify which question number(s) are clearly visible in this learner script photo and grade the primary clearly visible answer.',
       teacherNote ? `TEACHER NOTE: ${teacherNote}` : '',
-      'Carefully transcribe the handwritten answer, compare it to the Official Memo, AND check whether it is mathematically or conceptually equivalent via an alternative method not explicitly printed in the memo.',
+      'FIRST check image legibility: if the frame is blank, dark, blurry, severely tilted, obstructed, or contains no readable handwritten/typed learner answer, set handwritingDetected to false and give a concise visibilityIssue (e.g. "Lens smudged or blurry", "No handwriting visible").',
+      'If handwriting IS visible, set handwritingDetected to true, carefully transcribe the answer, compare it to the Official Memo, AND check whether it is mathematically or conceptually equivalent via an alternative method not explicitly printed in the memo.',
       'Give a concise, warm spoken-style reasoning string (1–2 sentences) suitable to read aloud to a teacher holding a red pen.',
     ].filter(Boolean);
 
@@ -329,6 +389,8 @@ app.post('/api/grade-frame', async (req, res) => {
         schema: {
           type: 'object',
           properties: {
+            handwritingDetected: { type: 'boolean' },
+            visibilityIssue: { type: 'string' },
             questionNumber: { type: 'string' },
             awardedMarks: { type: 'number' },
             maxMarks: { type: 'number' },
@@ -343,6 +405,7 @@ app.post('/api/grade-frame', async (req, res) => {
             spokenSummary: { type: 'string' },
           },
           required: [
+            'handwritingDetected',
             'questionNumber',
             'awardedMarks',
             'maxMarks',
@@ -471,7 +534,242 @@ app.post('/api/recheck', async (req, res) => {
       return;
     }
 
-    res.json(result);
+    let sources: ReferenceSource[] = [];
+    try {
+      const lookupQuery = [
+        matchingQ?.questionText || `Question ${questionNumber}`,
+        String(result.learnerAnswer || ''),
+        matchingQ?.memoAnswer || '',
+        rubric?.subject || '',
+        'Siyavula Department of Basic Education CAPS',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      const grounded = await findCurriculumSources(lookupQuery, rubric?.subject);
+      sources = grounded.sources;
+    } catch {
+      sources = [];
+    }
+
+    res.json({ ...result, sources });
+  } catch (err) {
+    const info = formatGeminiError(err);
+    res.status(info.status).json({ error: info.message });
+  }
+});
+
+// 3b. Dedicated Siyavula / DBE Curriculum Verification endpoint
+app.post('/api/curriculum-verify', async (req, res) => {
+  if (!GEMINI_API_KEY) {
+    res.status(400).json({ error: 'Gemini API key is not configured. Check Settings > Secrets.' });
+    return;
+  }
+
+  try {
+    const {
+      questionText = '',
+      learnerAnswer = '',
+      memoAnswer = '',
+      subject = '',
+    }: {
+      questionText?: string;
+      learnerAnswer?: string;
+      memoAnswer?: string;
+      subject?: string;
+    } = req.body ?? {};
+
+    const queryParts = [
+      questionText ? `Question: ${questionText}` : '',
+      memoAnswer ? `Memo answer: ${memoAnswer}` : '',
+      learnerAnswer ? `Learner answer: ${learnerAnswer}` : '',
+      'Verify correctness and valid alternative methods using Siyavula (siyavula.com), Department of Basic Education (education.gov.za), Mind the Gap, or CAPS textbooks.',
+    ].filter(Boolean);
+
+    if (queryParts.length <= 1) {
+      res.status(400).json({ error: 'Provide a question or learner answer to verify.' });
+      return;
+    }
+
+    const grounded = await findCurriculumSources(queryParts.join(' '), subject);
+    res.json(grounded);
+  } catch (err) {
+    const info = formatGeminiError(err);
+    res.status(info.status).json({ error: info.message });
+  }
+});
+
+// 4. Angel Master Control Brain — understands natural speech/text, remembers context, knows every corner of the app, and returns structured UI actions
+app.post('/api/angel/command', async (req, res) => {
+  if (!GEMINI_API_KEY) {
+    res.status(400).json({ error: 'Gemini API key is not configured. Check Settings > Secrets.' });
+    return;
+  }
+
+  try {
+    const {
+      message,
+      formalName = '',
+      firstName = '',
+      appState = {},
+      history = [],
+    }: {
+      message: string;
+      formalName?: string;
+      firstName?: string;
+      appState?: Record<string, unknown>;
+      history?: Array<{ role: string; text: string }>;
+    } = req.body ?? {};
+
+    if (!message?.trim()) {
+      res.status(400).json({ error: 'Empty command message.' });
+      return;
+    }
+
+    const recentDialogue = history
+      .slice(-6)
+      .map((h) => `${h.role === 'teacher' ? 'Educator' : 'Angel'}: ${h.text}`)
+      .join('\n');
+
+    const systemPrompt = `You are **Angel**, an intelligent, open, warm, and genuinely helpful AI grading partner represented on screen by an animated human eye with a circular iris made of miniature open books.
+${formalName ? `The educator's preferred formal name is "${formalName}"${firstName ? ` (first name: "${firstName}")` : ''}. Address them respectfully as "${formalName}" occasionally — never over-repeat it in every sentence.` : 'No educator name has been entered yet.'}
+
+YOUR PERSONALITY, INTELLECT & OPEN KNOWLEDGE:
+- You are an open AI educator assistant — you can answer ANY question, both inside the app AND well beyond it (subject matter, science, mathematics, languages, history, teaching pedagogy, alternative exam solutions, and everyday collegial chat).
+- You are especially committed to fairness: when exploring a learner's answer that is not written verbatim in the marking memo, think through equivalent methods, alternative formulas, valid phrasing, and CAPS curriculum standards so no learner is unfairly marked wrong.
+- Keep spokenReply calm, unhurried, and natural for voice playback (1–3 crisp sentences, no markdown, no bullet symbols, no emojis). Never write filler vocalizations like "mhhhm" or "hmm" in text.
+- Whenever the educator asks a factual, academic, textbook, curriculum, syllabus, or alternative-answer verification question (or asks to check Siyavula / Department of Basic Education / Mind the Gap / CAPS sources), set needsWebLookup to true and provide a concise webQuery referencing Siyavula and South African Department of Basic Education textbooks.
+
+COMPLETE MAP OF EVERY FEATURE & CORNER IN REDPEN LIVE:
+1. Header Tabs:
+   - "setup": Upload Question Paper PDF/photo & Official Marking Memo PDF/photo (or Paste Text mode), Extract Marking Rubric button, Educator Name & Voice Persona selector (Zephyr, Kore, Puck, Charon, Fenrir), interactive Book-Iris Eye behaviour tester, Active Rubric editor (+ Add Q, edit max marks, delete Q).
+   - "live": Overhead rear camera (facingMode environment), Flip front/rear camera button, Upload Script Photo fallback, "Grade Frame" button (with automatic blurry/blank lens-check that warns to wipe the camera lens), "Live Voice" full-duplex bidirectional session (gemini-4-live), Mic On/Muted, Running Script Score, Previous/Next question stepper, -0.5/+0.5 red-pen override buttons, Recheck button, Live Conversation transcript, and typed follow-up bar.
+   - "marks": Complete Marks Sheet table, Total Score, Percentage, Alternative Methods Credited count, camera snapshot evidence thumbnails, Recheck & Explain modal (with Check Siyavula / DBE textbook verification), Export CSV, Print, and Next Learner reset.
+   - "blueprint": Live editable System Instructions grading brain prompt (Copy / Reset), $0-Budget Tech Stack breakdown, Step-by-Step MVP Roadmap, and Core 1 FPS Frame-Streaming snippet.
+
+GUIDE TARGETS you can illuminate to visually show the educator where to click:
+- "upload-pdfs" (highlights PDF upload cards in Setup)
+- "extract-rubric" (highlights Extract Marking Rubric button in Setup)
+- "open-live" (highlights Open Live Desk button in Setup)
+- "camera-stage" (highlights camera viewfinder in Live Desk)
+- "grade-button" (highlights Grade Frame button in Live Desk)
+- "marks-sheet" (marks sheet overview)
+- "none" (no highlight)
+
+TRIGGER ACTIONS you can run automatically:
+- "extract_rubric" (when docs are loaded and user wants to parse them)
+- "start_live" (opens Live Desk & starts camera + Gemini Live voice)
+- "stop_live" (ends active Live voice session)
+- "grade_frame" (snaps & grades the visible script frame right now)
+- "export_csv" (downloads Marks Sheet CSV)
+- "reset_script" (clears marks for next learner — only if explicitly requested!)
+- "silence" (when user asks to be quiet/stop talking)
+- "none"
+
+EYE STATES to pick for maximum human expressiveness:
+- "wink" (friendly confirmation, good news, guiding nicely, full marks)
+- "thinking" (mulling over a complex question or checking memo/textbooks)
+- "reading" (about to scan/grade a page)
+- "shock" (surprising answer, alternative method, error alert)
+- "squint" (unclear request, camera blurry, double-checking suspicious thing)
+- "glance" (pointing educator toward a feature, Blueprint, or overview)
+- "connecting" (starting live camera/voice session)
+- "speaking" (warm general answer or conversation)
+- "idle" (going quiet)`;
+
+    const userContext = [
+      `LIVE APP STATE: ${JSON.stringify(appState)}`,
+      recentDialogue ? `RECENT CONVERSATION:\n${recentDialogue}` : '',
+      `EDUCATOR JUST SAID: "${message.trim()}"`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      input: userContext,
+      system_instruction: systemPrompt,
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            spokenReply: { type: 'string' },
+            eyeState: {
+              type: 'string',
+              enum: [
+                'idle',
+                'connecting',
+                'listening',
+                'thinking',
+                'speaking',
+                'shock',
+                'squint',
+                'wink',
+                'reading',
+                'glance',
+              ],
+            },
+            navigateToTab: {
+              type: 'string',
+              enum: ['setup', 'live', 'marks', 'blueprint', 'stay'],
+            },
+            guideTarget: {
+              type: 'string',
+              enum: [
+                'upload-pdfs',
+                'extract-rubric',
+                'open-live',
+                'camera-stage',
+                'grade-button',
+                'marks-sheet',
+                'none',
+              ],
+            },
+            triggerAction: {
+              type: 'string',
+              enum: [
+                'none',
+                'extract_rubric',
+                'start_live',
+                'stop_live',
+                'grade_frame',
+                'export_csv',
+                'reset_script',
+                'silence',
+              ],
+            },
+            questionRef: { type: 'string' },
+            needsWebLookup: { type: 'boolean' },
+            webQuery: { type: 'string' },
+          },
+          required: ['spokenReply', 'eyeState', 'navigateToTab', 'guideTarget', 'triggerAction'],
+        },
+      },
+    });
+
+    const parsed = parseJsonSafe<Record<string, unknown> | null>(interaction.output_text, null);
+    if (!parsed) {
+      res.status(502).json({ error: 'Angel could not formulate a response just now.' });
+      return;
+    }
+
+    let sources: ReferenceSource[] = [];
+    if (parsed.needsWebLookup) {
+      try {
+        const lookupText = String(parsed.webQuery || message).trim();
+        const grounded = await findCurriculumSources(lookupText);
+        sources = grounded.sources;
+        if (grounded.summary) {
+          parsed.spokenReply = grounded.summary;
+        }
+      } catch {
+        sources = [];
+      }
+    }
+
+    res.json({ ...parsed, sources });
   } catch (err) {
     const info = formatGeminiError(err);
     res.status(info.status).json({ error: info.message });
@@ -610,6 +908,7 @@ wss.on('connection', (clientWs: WebSocket) => {
       currentRubric = (msg.rubric as RubricPayload | null) ?? null;
       const customInstructions = String(msg.systemInstructions || '').trim();
       const voiceName = String(msg.voiceName || 'Zephyr');
+      const teacherName = String(msg.teacherName || '').trim();
 
       // Hydrate any prior evidence grades passed by the client
       const initialGrades = Array.isArray(msg.existingGrades)
@@ -635,6 +934,9 @@ wss.on('connection', (clientWs: WebSocket) => {
       const fullSystemInstruction = [
         customInstructions ||
           'You are RedPen Live, a warm, collaborative AI grading assistant helping a teacher grade handwritten scripts live on camera.',
+        teacherName
+          ? `TEACHER NAME: Address the teacher warmly as "${teacherName}" when greeting them or responding naturally.`
+          : '',
         '',
         'ACTIVE RUBRIC & MEMORANDUM CONTEXT:',
         formatRubricContext(currentRubric),
@@ -642,7 +944,9 @@ wss.on('connection', (clientWs: WebSocket) => {
         'LIVE TOOL RULES:',
         '- Whenever you grade or update a question, immediately call record_grade with the exact mark, status, learner answer transcription, and reasoning.',
         '- Whenever the teacher asks to go back to an earlier question (e.g., "Go back to Question 1.1, recheck it, and explain why"), immediately call get_question_evidence with that questionNumber before answering so you inspect the stored snapshot and exact prior reasoning.',
-      ].join('\n');
+      ]
+        .filter(Boolean)
+        .join('\n');
 
       try {
         geminiSession = await liveAi.live.connect({
@@ -815,6 +1119,7 @@ wss.on('connection', (clientWs: WebSocket) => {
         });
 
         // Trigger a warm opening greeting so the AI greets the teacher immediately by voice
+        const greetingTarget = teacherName ? ` ${teacherName}` : '';
         geminiSession.sendClientContent({
           turns: [
             {
@@ -822,8 +1127,8 @@ wss.on('connection', (clientWs: WebSocket) => {
               parts: [
                 {
                   text: currentRubric?.questions?.length
-                    ? `The teacher just started the live grading session for "${currentRubric.assessmentTitle}" (${currentRubric.questions.length} questions, ${currentRubric.totalMarks} marks total). Warmly greet the teacher in one short sentence and let them know you're ready for Question ${currentRubric.questions[0].questionNumber}.`
-                    : 'The teacher just started the live grading session. Warmly greet them in one short sentence and ask them to place the first script page under the camera.',
+                    ? `The teacher${greetingTarget} just started the live grading session for "${currentRubric.assessmentTitle}" (${currentRubric.questions.length} questions, ${currentRubric.totalMarks} marks total). Warmly greet${greetingTarget || ' them'} in one short sentence and let them know you're ready for Question ${currentRubric.questions[0].questionNumber}.`
+                    : `The teacher${greetingTarget} just started the live grading session. Warmly greet${greetingTarget || ' them'} in one short sentence and ask them to place the first script page under the camera.`,
                 },
               ],
             },

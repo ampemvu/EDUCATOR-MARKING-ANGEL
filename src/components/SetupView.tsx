@@ -1,8 +1,10 @@
-import { useState, useRef } from 'react';
+import { useState, useRef, useEffect, useCallback } from 'react';
 import { Upload, FileText, X, Check, AlertCircle, Loader2, ArrowRight, Plus, Trash2 } from 'lucide-react';
-import type { RubricData, RubricQuestion, UploadedDoc } from '../types.ts';
+import type { GuideTarget, OrbState, RubricData, RubricQuestion, UploadedDoc } from '../types.ts';
 import { VOICE_OPTIONS } from '../data/blueprintData.ts';
+import { EYE_PHRASES } from '../data/eyePhrases.ts';
 import { formatBytes, readFileAsBase64 } from '../utils/audioPcm.ts';
+import { VoiceOrb } from './VoiceOrb.tsx';
 
 interface SetupViewProps {
   questionPaperDoc: UploadedDoc | null;
@@ -11,12 +13,18 @@ interface SetupViewProps {
   memoText: string;
   rubric: RubricData | null;
   voiceName: string;
+  teacherName: string;
+  guideTarget: GuideTarget;
+  extractSignal: number;
+  onSetGuideTarget: (target: GuideTarget) => void;
+  onEyeEvent: (state: OrbState, message?: string, speakAloud?: boolean) => void;
   onSetQuestionPaperDoc: (doc: UploadedDoc | null) => void;
   onSetMemoDoc: (doc: UploadedDoc | null) => void;
   onSetQuestionPaperText: (text: string) => void;
   onSetMemoText: (text: string) => void;
   onSetRubric: (rubric: RubricData | null) => void;
   onSetVoiceName: (voice: string) => void;
+  onSetTeacherName: (name: string) => void;
   onProceedToLive: () => void;
 }
 
@@ -27,17 +35,26 @@ export function SetupView({
   memoText,
   rubric,
   voiceName,
+  teacherName,
+  guideTarget,
+  extractSignal,
+  onSetGuideTarget,
+  onEyeEvent,
   onSetQuestionPaperDoc,
   onSetMemoDoc,
   onSetQuestionPaperText,
   onSetMemoText,
   onSetRubric,
   onSetVoiceName,
+  onSetTeacherName,
   onProceedToLive,
 }: SetupViewProps) {
   const [inputMode, setInputMode] = useState<'files' | 'text'>('files');
   const [extracting, setExtracting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [previewState, setPreviewState] = useState<OrbState>('idle');
+  const previewAmpRef = useRef(0.42);
+  const lastExtractSignalRef = useRef(extractSignal);
 
   const qpInputRef = useRef<HTMLInputElement | null>(null);
   const memoInputRef = useRef<HTMLInputElement | null>(null);
@@ -45,11 +62,13 @@ export function SetupView({
   const handleFilePicked = async (
     file: File | undefined,
     setter: (doc: UploadedDoc | null) => void,
+    otherLoaded: boolean,
   ) => {
     if (!file) return;
     setError(null);
     if (file.size > 20 * 1024 * 1024) {
       setError(`${file.name} is larger than 20 MB. Please upload a smaller PDF or photo.`);
+      onEyeEvent('squint', `${file.name} is over 20 MB. Please pick a smaller PDF or photo.`, true);
       return;
     }
     try {
@@ -60,6 +79,12 @@ export function SetupView({
         size: file.size,
         base64Data,
       });
+      if (otherLoaded) {
+        onSetGuideTarget('extract-rubric');
+        onEyeEvent('wink', EYE_PHRASES.guideExtract(), true);
+      } else {
+        onEyeEvent('wink', `Loaded ${file.name}. Now upload the second document.`, true);
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to read file.');
     }
@@ -70,13 +95,16 @@ export function SetupView({
       ? Boolean(questionPaperDoc || memoDoc)
       : Boolean(questionPaperText.trim() || memoText.trim());
 
-  const handleExtractRubric = async () => {
+  const handleExtractRubric = useCallback(async () => {
     if (!canExtract) {
       setError('Upload your Question Paper and Marking Memo (or paste text) before building the rubric.');
+      onSetGuideTarget('upload-pdfs');
+      onEyeEvent('squint', EYE_PHRASES.guideUpload(teacherName), true);
       return;
     }
     setExtracting(true);
     setError(null);
+    onEyeEvent('connecting', EYE_PHRASES.thinking(), true);
 
     try {
       const response = await fetch('/api/rubric/extract', {
@@ -94,12 +122,34 @@ export function SetupView({
         throw new Error(data.error || 'Could not extract the rubric from your documents.');
       }
       onSetRubric(data as RubricData);
+      onSetGuideTarget('open-live');
+      onEyeEvent('wink', EYE_PHRASES.guideOpenLive(), true);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Extraction failed.');
+      const msg = e instanceof Error ? e.message : 'Extraction failed.';
+      setError(msg);
+      onEyeEvent('shock', msg, true);
     } finally {
       setExtracting(false);
     }
-  };
+  }, [
+    canExtract,
+    inputMode,
+    questionPaperDoc,
+    memoDoc,
+    questionPaperText,
+    memoText,
+    onSetRubric,
+    onSetGuideTarget,
+    onEyeEvent,
+    teacherName,
+  ]);
+
+  useEffect(() => {
+    if (extractSignal !== lastExtractSignalRef.current) {
+      lastExtractSignalRef.current = extractSignal;
+      handleExtractRubric();
+    }
+  }, [extractSignal, handleExtractRubric]);
 
   const handleUpdateQuestionMark = (index: number, newMax: number) => {
     if (!rubric) return;
@@ -163,7 +213,18 @@ export function SetupView({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-start">
         {/* Left: Document ingestion & voice setup */}
         <div className="lg:col-span-7 space-y-6">
-          <div className="bg-white border border-[#E2E3DC] rounded-2xl p-5 sm:p-6">
+          <div
+            className={`bg-white border rounded-2xl p-5 sm:p-6 transition-all ${
+              guideTarget === 'upload-pdfs'
+                ? 'border-[#C81E1E] ring-4 ring-[#C81E1E]/20'
+                : 'border-[#E2E3DC]'
+            }`}
+          >
+            {guideTarget === 'upload-pdfs' && (
+              <div className="mb-3 text-xs font-semibold text-[#C81E1E]">
+                Next step: Upload your Question Paper and Official Marking Memo PDFs below
+              </div>
+            )}
             <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-[#E2E3DC]">
               <div>
                 <h2 className="text-lg font-semibold text-[#181A1F]">1. Assessment Documents</h2>
@@ -210,7 +271,7 @@ export function SetupView({
                     accept="application/pdf,image/png,image/jpeg,image/webp"
                     className="hidden"
                     onChange={(e) => {
-                      handleFilePicked(e.target.files?.[0], onSetQuestionPaperDoc);
+                      handleFilePicked(e.target.files?.[0], onSetQuestionPaperDoc, Boolean(memoDoc));
                       e.target.value = '';
                     }}
                   />
@@ -241,7 +302,7 @@ export function SetupView({
                       onDragOver={(e) => e.preventDefault()}
                       onDrop={(e) => {
                         e.preventDefault();
-                        handleFilePicked(e.dataTransfer.files?.[0], onSetQuestionPaperDoc);
+                        handleFilePicked(e.dataTransfer.files?.[0], onSetQuestionPaperDoc, Boolean(memoDoc));
                       }}
                       className="flex flex-col items-center justify-center text-center p-5 rounded-xl border border-dashed border-[#C6C9BE] hover:border-[#C81E1E] hover:bg-[#FEF2F2]/40 transition-colors min-h-[120px] cursor-pointer"
                     >
@@ -267,7 +328,7 @@ export function SetupView({
                     accept="application/pdf,image/png,image/jpeg,image/webp"
                     className="hidden"
                     onChange={(e) => {
-                      handleFilePicked(e.target.files?.[0], onSetMemoDoc);
+                      handleFilePicked(e.target.files?.[0], onSetMemoDoc, Boolean(questionPaperDoc));
                       e.target.value = '';
                     }}
                   />
@@ -298,7 +359,7 @@ export function SetupView({
                       onDragOver={(e) => e.preventDefault()}
                       onDrop={(e) => {
                         e.preventDefault();
-                        handleFilePicked(e.dataTransfer.files?.[0], onSetMemoDoc);
+                        handleFilePicked(e.dataTransfer.files?.[0], onSetMemoDoc, Boolean(questionPaperDoc));
                       }}
                       className="flex flex-col items-center justify-center text-center p-5 rounded-xl border border-dashed border-[#C6C9BE] hover:border-[#C81E1E] hover:bg-[#FEF2F2]/40 transition-colors min-h-[120px] cursor-pointer"
                     >
@@ -356,7 +417,9 @@ export function SetupView({
                 type="button"
                 onClick={handleExtractRubric}
                 disabled={extracting || !canExtract}
-                className="min-h-[44px] px-5 py-2.5 inline-flex items-center justify-center gap-2 rounded-lg bg-[#181A1F] text-white text-sm font-semibold hover:bg-[#2E323B] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                className={`min-h-[44px] px-5 py-2.5 inline-flex items-center justify-center gap-2 rounded-lg bg-[#181A1F] text-white text-sm font-semibold hover:bg-[#2E323B] disabled:opacity-45 disabled:cursor-not-allowed transition-all cursor-pointer ${
+                  guideTarget === 'extract-rubric' ? 'ring-4 ring-[#C81E1E]/35 bg-[#C81E1E] hover:bg-[#9B1C1C]' : ''
+                }`}
               >
                 {extracting ? (
                   <>
@@ -371,7 +434,11 @@ export function SetupView({
               <button
                 type="button"
                 onClick={onProceedToLive}
-                className="min-h-[44px] px-4 py-2.5 inline-flex items-center gap-1.5 text-sm font-semibold text-[#C81E1E] hover:text-[#9B1C1C] transition-colors cursor-pointer"
+                className={`min-h-[44px] px-4 py-2.5 inline-flex items-center gap-1.5 text-sm font-semibold rounded-lg transition-all cursor-pointer ${
+                  guideTarget === 'open-live'
+                    ? 'bg-[#C81E1E] text-white ring-4 ring-[#C81E1E]/25 hover:bg-[#9B1C1C]'
+                    : 'text-[#C81E1E] hover:text-[#9B1C1C]'
+                }`}
               >
                 Open Live Desk
                 <ArrowRight className="w-4 h-4" />
@@ -379,12 +446,23 @@ export function SetupView({
             </div>
           </div>
 
-          {/* Voice Persona Selection */}
-          <div className="bg-white border border-[#E2E3DC] rounded-2xl p-5 sm:p-6">
-            <h2 className="text-lg font-semibold text-[#181A1F]">2. Assistant Voice</h2>
-            <p className="text-xs sm:text-sm text-[#565C68] mt-0.5 mb-4">
-              Choose the voice that greets you and calls out marks during live grading.
-            </p>
+          {/* Voice Persona & Teacher Name + Eye Companion Preview */}
+          <div className="bg-white border border-[#E2E3DC] rounded-2xl p-5 sm:p-6 space-y-5">
+            <div>
+              <h2 className="text-lg font-semibold text-[#181A1F]">2. Educator Name &amp; Assistant Voice</h2>
+              <p className="text-xs sm:text-sm text-[#565C68] mt-0.5">
+                Optional name used for warm greetings and loading cues. Connects automatically to the registered profile name when integrated.
+              </p>
+              <input
+                type="text"
+                value={teacherName}
+                onChange={(e) => onSetTeacherName(e.target.value)}
+                placeholder="Your name (optional)"
+                aria-label="Educator name for voice greetings"
+                className="mt-3 w-full sm:max-w-xs min-h-[42px] rounded-xl border border-[#D4D6CD] bg-[#FBFBF9] px-3.5 py-2 text-sm text-[#181A1F] placeholder:text-[#8A909E] focus:outline-none focus:ring-2 focus:ring-[#C81E1E]/30 focus:border-[#C81E1E]"
+              />
+            </div>
+
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
               {VOICE_OPTIONS.map((v) => {
                 const selected = voiceName === v.id;
@@ -408,6 +486,61 @@ export function SetupView({
                   </button>
                 );
               })}
+            </div>
+
+            {/* Interactive Book-Iris Eye Expression Preview */}
+            <div className="rounded-xl bg-[#0F1115] border border-[#232730] p-4 flex flex-col sm:flex-row items-center justify-between gap-4">
+              <VoiceOrb
+                state={previewState}
+                amplitudeRef={previewAmpRef}
+                size={96}
+                teacherName={teacherName.trim() || undefined}
+              />
+              <div className="flex-1 min-w-0 text-center sm:text-left">
+                <div className="text-sm font-semibold text-white">
+                  Test Human Eye Behaviours
+                </div>
+                <p className="text-xs text-neutral-400 mt-1 leading-relaxed">
+                  Preview natural blinking, reading saccades, squinting when lens is unclear, warm winks, glances, closed-eye thinking, circular book-ring loading, shock, and live voice pulses.
+                </p>
+                <div className="mt-3 flex flex-wrap justify-center sm:justify-start gap-1.5">
+                  {(
+                    [
+                      ['idle', 'Live Blink'],
+                      ['connecting', 'Loading'],
+                      ['thinking', 'Thinking'],
+                      ['reading', 'Reading'],
+                      ['squint', 'Squint'],
+                      ['wink', 'Wink'],
+                      ['glance', 'Glance'],
+                      ['shock', 'Shock'],
+                      ['speaking', 'Speaking'],
+                    ] as Array<[OrbState, string]>
+                  ).map(([s, label]) => (
+                    <button
+                      key={s}
+                      type="button"
+                      onClick={() => {
+                        setPreviewState(s);
+                        if (s === 'connecting') onEyeEvent('connecting', EYE_PHRASES.loading(teacherName), true);
+                        else if (s === 'thinking') onEyeEvent('thinking', EYE_PHRASES.thinking(), true);
+                        else if (s === 'squint') onEyeEvent('squint', EYE_PHRASES.lensDirty(), true);
+                        else if (s === 'reading') onEyeEvent('reading', EYE_PHRASES.reading(), true);
+                        else if (s === 'wink') onEyeEvent('wink', EYE_PHRASES.fullMarks('1.1'), true);
+                        else if (s === 'shock') onEyeEvent('shock', EYE_PHRASES.alternativeFound('1.1'), true);
+                        else onEyeEvent(s);
+                      }}
+                      className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                        previewState === s
+                          ? 'bg-[#C81E1E] text-white'
+                          : 'bg-white/10 text-neutral-200 hover:bg-white/20'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
           </div>
         </div>

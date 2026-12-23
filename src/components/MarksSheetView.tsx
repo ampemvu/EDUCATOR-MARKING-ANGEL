@@ -1,11 +1,12 @@
-import { useState } from 'react';
-import { Download, Printer, RotateCcw, Trash2, Loader2, CheckCircle2, AlertTriangle, XCircle, X } from 'lucide-react';
-import type { GradeRecord, RubricData } from '../types.ts';
+import { useState, useEffect, useRef } from 'react';
+import { Download, Printer, RotateCcw, Trash2, Loader2, CheckCircle2, AlertTriangle, XCircle, X, BookOpen, ExternalLink } from 'lucide-react';
+import type { GradeRecord, ReferenceSource, RubricData } from '../types.ts';
 
 interface MarksSheetViewProps {
   rubric: RubricData | null;
   grades: Record<string, GradeRecord>;
   systemInstructions: string;
+  exportCsvSignal?: number;
   onUpsertGrade: (record: GradeRecord) => void;
   onResetScript: () => void;
   onGoToLive: () => void;
@@ -15,6 +16,7 @@ export function MarksSheetView({
   rubric,
   grades,
   systemInstructions,
+  exportCsvSignal = 0,
   onUpsertGrade,
   onResetScript,
   onGoToLive,
@@ -23,6 +25,10 @@ export function MarksSheetView({
   const [selectedRecord, setSelectedRecord] = useState<GradeRecord | null>(null);
   const [recheckPrompt, setRecheckPrompt] = useState('');
   const [recheckError, setRecheckError] = useState<string | null>(null);
+  const [verifyingCurriculum, setVerifyingCurriculum] = useState(false);
+  const [curriculumSummary, setCurriculumSummary] = useState<string | null>(null);
+  const [curriculumError, setCurriculumError] = useState<string | null>(null);
+  const lastExportSignalRef = useRef(exportCsvSignal);
 
   const orderedRows: Array<{
     questionNumber: string;
@@ -80,6 +86,16 @@ export function MarksSheetView({
     URL.revokeObjectURL(url);
   };
 
+  useEffect(() => {
+    if (exportCsvSignal !== lastExportSignalRef.current) {
+      lastExportSignalRef.current = exportCsvSignal;
+      if (orderedRows.length > 0) {
+        handleExportCsv();
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [exportCsvSignal]);
+
   const handleRecheck = async (record: GradeRecord, prompt: string) => {
     setRecheckingQn(record.questionNumber);
     setRecheckError(null);
@@ -113,6 +129,7 @@ export function MarksSheetView({
         reasoning: String(data.reasoning || record.reasoning),
         alternativeUsed: Boolean(data.alternativeUsed),
         alternativeNote: data.alternativeNote ? String(data.alternativeNote) : record.alternativeNote,
+        sources: Array.isArray(data.sources) ? (data.sources as ReferenceSource[]) : record.sources,
         timestamp: new Date().toISOString(),
       };
       onUpsertGrade(updated);
@@ -122,6 +139,45 @@ export function MarksSheetView({
       setRecheckError(e instanceof Error ? e.message : 'Recheck failed.');
     } finally {
       setRecheckingQn(null);
+    }
+  };
+
+  const handleVerifyCurriculum = async (record: GradeRecord) => {
+    setVerifyingCurriculum(true);
+    setCurriculumError(null);
+    setCurriculumSummary(null);
+    try {
+      const matchingQ = rubric?.questions?.find(
+        (q) => q.questionNumber.toLowerCase() === record.questionNumber.toLowerCase(),
+      );
+      const response = await fetch('/api/curriculum-verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          questionText: matchingQ?.questionText || `Question ${record.questionNumber}`,
+          memoAnswer: matchingQ?.memoAnswer || '',
+          learnerAnswer: record.learnerAnswer,
+          subject: rubric?.subject || '',
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Could not check textbook sources.');
+
+      const returnedSources: ReferenceSource[] = Array.isArray(data.sources) ? data.sources : [];
+      setCurriculumSummary(String(data.summary || 'Checked Siyavula and DBE textbook references.'));
+      if (returnedSources.length > 0) {
+        const updated: GradeRecord = {
+          ...record,
+          sources: returnedSources,
+          timestamp: new Date().toISOString(),
+        };
+        onUpsertGrade(updated);
+        setSelectedRecord(updated);
+      }
+    } catch (e) {
+      setCurriculumError(e instanceof Error ? e.message : 'Could not check textbook sources.');
+    } finally {
+      setVerifyingCurriculum(false);
     }
   };
 
@@ -344,6 +400,8 @@ export function MarksSheetView({
                           onClick={() => {
                             setSelectedRecord(row.record!);
                             setRecheckError(null);
+                            setCurriculumSummary(null);
+                            setCurriculumError(null);
                           }}
                           className="min-h-[34px] px-2.5 py-1 inline-flex items-center gap-1 rounded-lg bg-[#FEF2F2] text-xs font-semibold text-[#9B1C1C] hover:bg-[#FEE2E2] cursor-pointer"
                         >
@@ -380,7 +438,11 @@ export function MarksSheetView({
               </div>
               <button
                 type="button"
-                onClick={() => setSelectedRecord(null)}
+                onClick={() => {
+                  setSelectedRecord(null);
+                  setCurriculumSummary(null);
+                  setCurriculumError(null);
+                }}
                 aria-label="Close recheck dialog"
                 className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-[#565C68] hover:bg-[#F6F6F2] cursor-pointer"
               >
@@ -406,6 +468,45 @@ export function MarksSheetView({
                 </p>
               </div>
 
+              {(curriculumSummary || (selectedRecord.sources && selectedRecord.sources.length > 0)) && (
+                <div className="rounded-xl border border-[#E2E3DC] bg-[#FBFBF9] p-3.5 space-y-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-[#181A1F]">
+                    <BookOpen className="w-3.5 h-3.5 text-[#047857]" />
+                    <span>Siyavula &amp; DBE References</span>
+                  </div>
+                  {curriculumSummary && (
+                    <p className="text-xs text-[#3C414D] leading-relaxed">
+                      {curriculumSummary}
+                    </p>
+                  )}
+                  {selectedRecord.sources && selectedRecord.sources.length > 0 && (
+                    <ul className="space-y-1">
+                      {selectedRecord.sources.map((src) => {
+                        let host = src.url;
+                        try {
+                          host = new URL(src.url).hostname.replace(/^www\./, '');
+                        } catch {
+                          // keep raw
+                        }
+                        return (
+                          <li key={src.url}>
+                            <a
+                              href={src.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-xs font-medium text-[#9B1C1C] hover:underline"
+                            >
+                              <span className="truncate max-w-[340px]">{src.title || host}</span>
+                              <ExternalLink className="w-3 h-3 shrink-0" />
+                            </a>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              )}
+
               <div>
                 <label htmlFor="recheck-ask" className="block text-xs font-semibold text-[#181A1F] mb-1.5">
                   Ask Gemini to recheck something specific
@@ -420,39 +521,63 @@ export function MarksSheetView({
                 />
               </div>
 
-              {recheckError && (
+              {(recheckError || curriculumError) && (
                 <p className="text-xs text-[#991B1B] bg-[#FEF2F2] rounded-lg px-3 py-2">
-                  {recheckError}
+                  {recheckError || curriculumError}
                 </p>
               )}
             </div>
 
-            <div className="px-5 py-3.5 border-t border-[#E2E3DC] flex items-center justify-end gap-2">
+            <div className="px-5 py-3.5 border-t border-[#E2E3DC] flex flex-wrap items-center justify-between gap-2">
               <button
                 type="button"
-                onClick={() => setSelectedRecord(null)}
-                className="min-h-[40px] px-4 py-2 rounded-lg text-xs font-semibold text-[#565C68] hover:bg-[#F6F6F2] cursor-pointer"
+                disabled={verifyingCurriculum}
+                onClick={() => handleVerifyCurriculum(selectedRecord)}
+                className="min-h-[40px] px-3.5 py-2 inline-flex items-center gap-1.5 rounded-lg border border-[#E2E3DC] bg-white text-xs font-semibold text-[#181A1F] hover:bg-[#F6F6F2] disabled:opacity-50 cursor-pointer"
               >
-                Close
-              </button>
-              <button
-                type="button"
-                disabled={recheckingQn === selectedRecord.questionNumber}
-                onClick={() => handleRecheck(selectedRecord, recheckPrompt)}
-                className="min-h-[40px] px-4 py-2 inline-flex items-center gap-1.5 rounded-lg bg-[#C81E1E] text-white text-xs font-semibold hover:bg-[#9B1C1C] disabled:opacity-50 cursor-pointer"
-              >
-                {recheckingQn === selectedRecord.questionNumber ? (
+                {verifyingCurriculum ? (
                   <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    Rechecking...
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    Checking...
                   </>
                 ) : (
                   <>
-                    <RotateCcw className="w-4 h-4" />
-                    Run Recheck
+                    <BookOpen className="w-3.5 h-3.5 text-[#047857]" />
+                    Check Siyavula / DBE
                   </>
                 )}
               </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedRecord(null);
+                    setCurriculumSummary(null);
+                    setCurriculumError(null);
+                  }}
+                  className="min-h-[40px] px-4 py-2 rounded-lg text-xs font-semibold text-[#565C68] hover:bg-[#F6F6F2] cursor-pointer"
+                >
+                  Close
+                </button>
+                <button
+                  type="button"
+                  disabled={recheckingQn === selectedRecord.questionNumber}
+                  onClick={() => handleRecheck(selectedRecord, recheckPrompt)}
+                  className="min-h-[40px] px-4 py-2 inline-flex items-center gap-1.5 rounded-lg bg-[#C81E1E] text-white text-xs font-semibold hover:bg-[#9B1C1C] disabled:opacity-50 cursor-pointer"
+                >
+                  {recheckingQn === selectedRecord.questionNumber ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      Rechecking...
+                    </>
+                  ) : (
+                    <>
+                      <RotateCcw className="w-4 h-4" />
+                      Run Recheck
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
           </div>
         </div>
