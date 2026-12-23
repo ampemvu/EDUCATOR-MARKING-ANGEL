@@ -1,0 +1,64 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Fraunces", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-chalk: #F6F6F2;
+  --color-paper: #FFFFFF;
+  --color-paper-muted: #EFEFE9;
+  --color-rule: #E2E3DC;
+  --color-ink: #181A1F;
+  --color-ink-secondary: #565C68;
+  --color-redpen: #C81E1E;
+  --color-redpen-dark: #9B1C1C;
+  --color-redpen-soft: #FEF2F2;
+  --color-studio: #0F1115;
+  --color-studio-panel: #171A21;
+  --color-mark-green: #047857;
+  --color-mark-amber: #B45309;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: var(--color-chalk);
+    color: var(--color-ink);
+  }
+
+  h1, h2, .font-display {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Smooth reduced motion respect */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Clean print styles for the Marks Sheet report */
+@media print {
+  header, nav, .no-print {
+    display: none !important;
+  }
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+  .print-full {
+    width: 100% !important;
+    max-width: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "RedPen Live",
+  "description": "AI-powered live camera and voice grading assistant for teachers. Upload a Question Paper and Marking Memo, stream handwritten learner scripts, evaluate alternative valid answers, and discuss marks hands-free.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
